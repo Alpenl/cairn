@@ -78,7 +78,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -mod=vendor -trimpath
 # ---------------------------------------------------------------------------
 # slim — the published runtime. `docker build .` (no --target) lands here.
 # ---------------------------------------------------------------------------
-FROM alpine:3.24 AS slim
+FROM alpine:3.25 AS slim
 
 ARG VERSION=0.0.0
 ARG COMMIT=unknown
