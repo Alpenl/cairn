@@ -2,9 +2,11 @@ package table
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/JohannesKaufmann/dom"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/internal/textutils"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/marker"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -12,7 +14,7 @@ import (
 
 type tableContent struct {
 	Alignments []string
-	Rows       [][][]byte
+	Rows       [][]*cell
 	Caption    []byte
 }
 
@@ -20,23 +22,35 @@ func containsNewline(b []byte) bool {
 	return bytes.Contains(b, []byte("\n"))
 }
 
+// containsCodeBlockNewline checks for the newlines of a code block.
+// They are only replaced with real newlines at the very end
+// (after the table was rendered) so they would break the table.
+func containsCodeBlockNewline(b []byte) bool {
+	return bytes.Contains(b, marker.BytesMarkerCodeBlockNewline)
+}
+
+// replaceNewlinesWithBreaks replaces the newlines with "<br />" tags.
+//
+// A "<br>" is rendered as a markdown hard line break ("  \n"). The trailing
+// spaces are only needed for the markdown syntax, so we remove them.
+//
+// Between two paragraphs (or other blocks) there is an empty line.
+// Multiple empty lines are reduced to one, so that the gap is always
+// the same: "first<br /><br />second".
+func replaceNewlinesWithBreaks(content []byte) []byte {
+	lines := bytes.Split(content, []byte("\n"))
+	for i := range lines {
+		lines[i] = bytes.TrimRight(lines[i], " ")
+	}
+	content = bytes.Join(lines, []byte("\n"))
+	content = textutils.TrimConsecutiveNewlines(content)
+
+	return bytes.ReplaceAll(content, []byte("\n"), []byte("<br />"))
+}
+
 func hasProblematicChildNode(node *html.Node) bool {
 	problematicNode := dom.FindFirstNode(node, func(n *html.Node) bool {
-		name := dom.NodeName(n)
-
-		if dom.NameIsHeading(name) {
-			return true
-		}
-		switch name {
-		case "table":
-			// This will be caught with the newline check anyway.
-			// But we can safe some effort by aborting early...
-			return true
-		case "hr", "ul", "ol", "blockquote":
-			return true
-		}
-
-		return false
+		return blockTagsWithoutSingleLine[dom.NodeName(n)]
 	})
 
 	return problematicNode != nil
@@ -75,9 +89,10 @@ func (p *tablePlugin) collectTableContent(ctx converter.Context, node *html.Node
 			return nil
 		}
 	}
-	if hasProblematicChildNode(node) {
+	if p.newlineBehavior != NewlineBehaviorHTML && hasProblematicChildNode(node) {
 		// There are certain nodes (e.g. <hr />) that cannot be in a table.
 		// If we found one, we unfortunately cannot convert the table.
+		// (With NewlineBehaviorHTML they are rendered as html tags instead.)
 		//
 		// Note: It is okay for a block node (e.g. <div>) to be in a table.
 		//       However once it causes multiple lines, it does not work anymore.
@@ -91,150 +106,137 @@ func (p *tablePlugin) collectTableContent(ctx converter.Context, node *html.Node
 		return nil
 	}
 
-	headerRowNode := selectHeaderRowNode(node)
-	normalRowNodes := selectNormalRowNodes(node, headerRowNode)
+	// - - - The table, like in the browser - - - //
+	sections := selectSections(node)
 
-	rows := p.collectRows(ctx, headerRowNode, normalRowNodes)
+	cellsPerRow, ok := p.collectCells(ctx, sections)
+	if !ok {
+		// The content of a cell does not fit into a table, so we unfortunately cannot convert the table.
+		return nil
+	}
+	rows, ok := p.placeCells(cellsPerRow)
+	if !ok {
+		// The table is too large, so we unfortunately cannot convert the table.
+		return nil
+	}
+
+	// - - - The special cases for markdown - - - //
+	for len(rows) > 0 && len(rows[0]) == 0 {
+		// A row without any cells is not displayed by the browser,
+		// so the header can also be in one of the next rows.
+		rows = rows[1:]
+	}
+	alignments := collectAlignments(rows)
+
+	if len(rows) == 0 || !isHeaderRow(rows[0]) {
+		// There needs to be a *header* row so that the table is recognized.
+		// If there is none it is better to have an empty header row...
+		rows = slices.Insert(rows, 0, []*cell{})
+	}
+	if p.skipEmptyRows {
+		rows = removeEmptyRows(rows)
+	}
+	if p.promoteFirstRowToHeader {
+		rows = removeFirstRowIfEmpty(rows)
+	}
 	if len(rows) == 0 {
 		return nil
 	}
 
-	for i, cells := range rows {
-		for j, cell := range cells {
-			if containsNewline(cell) {
-				if p.newlineBehavior == NewlineBehaviorPreserve {
-					// Replace newlines with <br /> tags
-					rows[i][j] = bytes.ReplaceAll(cell, []byte("\n"), []byte("<br />"))
-					continue
-				}
-				// We're configured to skip tables with newlines, return nil
-				return nil
-			}
-		}
-	}
-
 	return &tableContent{
-		Alignments: collectAlignments(headerRowNode, normalRowNodes),
+		Alignments: alignments,
 		Rows:       rows,
 		Caption:    collectCaption(ctx, node),
 	}
 }
 
-// Sometimes a cell wants to *span* over multiple columns or/and rows.
-// What should be displayed in those other cells?
-// Render exactly the same content OR an empty string?
-func (p *tablePlugin) getContentForMergedCell(originalContent []byte) []byte {
-	if p.spanCellBehavior == SpanBehaviorMirror {
-		return originalContent
-	}
-
-	return []byte("")
+func isHeaderRow(cells []*cell) bool {
+	return slices.ContainsFunc(cells, func(c *cell) bool { return c.isHeader })
 }
 
-func getFirstNode(node *html.Node, nodes ...*html.Node) *html.Node {
-	if node != nil {
-		return node
-	}
-	if len(nodes) >= 1 {
-		return nodes[0]
-	}
-	return nil
-}
-
-func collectAlignments(headerRowNode *html.Node, rowNodes []*html.Node) []string {
-	firstRow := getFirstNode(headerRowNode, rowNodes...)
-	if firstRow == nil {
+// collectAlignments uses the first row, since markdown only has one alignment per column.
+func collectAlignments(rows [][]*cell) []string {
+	if len(rows) == 0 {
 		return nil
 	}
 
-	cellNodes := dom.FindAllNodes(firstRow, func(node *html.Node) bool {
-		name := dom.NodeName(node)
-		return name == "th" || name == "td"
-	})
-
-	var alignments []string
-	for _, cellNode := range cellNodes {
-		align := dom.GetAttributeOr(cellNode, "align", "")
-
-		alignments = append(alignments, align)
+	// The alignment applies to every column that the cell covers.
+	alignments := make([]string, 0, len(rows[0]))
+	for _, c := range rows[0] {
+		alignments = append(alignments, c.align)
 	}
-
 	return alignments
 }
-func (p *tablePlugin) collectCellsInRow(ctx converter.Context, rowIndex int, rowNode *html.Node) ([][]byte, []modification) {
-	cellNodes := dom.FindAllNodes(rowNode, func(node *html.Node) bool {
-		name := dom.NodeName(node)
-		return name == "th" || name == "td"
-	})
 
-	cellContents := make([][]byte, 0, len(cellNodes))
-	modifications := make([]modification, 0)
+// collectCells returns the cells of every row.
+// It returns false if there is a cell that does not fit into a table.
+func (p *tablePlugin) collectCells(ctx converter.Context, sections [][]*html.Node) ([][]*cell, bool) {
+	var cellsPerRow [][]*cell
+	for _, rowNodes := range sections {
+		for i, rowNode := range rowNodes {
+			rowsLeft := len(rowNodes) - i // in this section, including this row
 
-	for index, cellNode := range cellNodes {
-		var buf bytes.Buffer
-		ctx.RenderNodes(ctx, &buf, cellNode)
+			var cells []*cell
+			for _, cellNode := range selectCellNodes(rowNode) {
+				content, ok := p.renderCell(ctx, cellNode)
+				if !ok {
+					return nil, false
+				}
 
-		content := buf.Bytes()
-		content = bytes.TrimSpace(content)
-
-		// The character "|" inside the content would mistakenly be recognized as part of the table. So we have to escape it.
-		content = bytes.Replace(content, []byte{byte(marker.MarkerEscaping), '|'}, []byte(`\|`), -1)
-		content = ctx.UnEscapeContent(content)
-
-		cellContents = append(cellContents, content)
-
-		// - - col / row span - - //
-		rowSpan := getNumberAttributeOr(cellNode, "rowspan", 1)
-		colSpan := getNumberAttributeOr(cellNode, "colspan", 1)
-
-		mods := calculateModifications(rowIndex, index, rowSpan, colSpan, p.getContentForMergedCell(content))
-
-		modifications = append(modifications, mods...)
+				cells = append(cells, &cell{
+					content:  content,
+					width:    cellWidth(content),
+					align:    dom.GetAttributeOr(cellNode, "align", ""),
+					isHeader: isHeaderCell(rowNode, cellNode),
+					rowSpan:  getRowSpan(cellNode, rowsLeft),
+					colSpan:  getColSpan(cellNode),
+				})
+			}
+			cellsPerRow = append(cellsPerRow, cells)
+		}
 	}
-
-	return cellContents, modifications
+	return cellsPerRow, true
 }
-func (p *tablePlugin) collectRows(ctx converter.Context, headerRowNode *html.Node, rowNodes []*html.Node) [][][]byte {
-	rowContents := make([][][]byte, 0, len(rowNodes)+1)
-	groupedModifications := make([][]modification, 0)
 
-	// - - 1. the header row - - //
-	if headerRowNode != nil {
-		cells, mods := p.collectCellsInRow(ctx, 0, headerRowNode)
-
-		rowContents = append(rowContents, cells)
-		groupedModifications = append(groupedModifications, mods)
-	} else {
-		// There needs to be *header* row so that the table is recognized.
-		// So it is better to have an empty header row...
-		rowContents = append(rowContents, [][]byte{})
+// renderCell returns false if the content does not fit into a table cell.
+func (p *tablePlugin) renderCell(ctx converter.Context, cellNode *html.Node) (content []byte, ok bool) {
+	if p.newlineBehavior == NewlineBehaviorHTML {
+		ctx = ctx.WithValue(ctxKeyBlockAsHTML, true)
 	}
 
-	// - - 2. the normal rows - - //
-	for index, rowNode := range rowNodes {
-		cells, mods := p.collectCellsInRow(ctx, index+1, rowNode)
+	var buf bytes.Buffer
+	// Note: Only the children are rendered, the cell itself
+	// is not written as an html tag by handleRenderBlockInCell.
+	ctx.RenderChildNodes(ctx, &buf, cellNode)
 
-		rowContents = append(rowContents, cells)
-		groupedModifications = append(groupedModifications, mods)
+	content = bytes.TrimSpace(buf.Bytes())
+
+	// The character "|" inside the content would mistakenly be recognized as part of the table. So we have to escape it.
+	//
+	// This applies to *every* "|" inside the cell — not just the ones in the text
+	// (which are marked by the escaping) but also e.g. inside of inline code,
+	// a link title or an image alt. Inside of a table, "\|" is also valid in those places.
+	content = bytes.ReplaceAll(content, []byte{byte(marker.MarkerEscaping), '|'}, []byte(`|`))
+	content = bytes.ReplaceAll(content, []byte(`|`), []byte(`\|`))
+	content = ctx.UnEscapeContent(content)
+
+	if containsCodeBlockNewline(content) {
+		// A code block cannot be inside a table cell. This can happen
+		// if a renderer (e.g. from another plugin) writes a code block.
+		return nil, false
 	}
-
-	// Sometimes a cell wants to *span* over multiple columns or/and rows.
-	// We collected these modifications and are now applying it,
-	// by shifting the cells around.
-	rowContents = applyGroupedModifications(rowContents, groupedModifications)
-
-	if p.skipEmptyRows {
-		rowContents = removeEmptyRows(rowContents)
+	if containsNewline(content) {
+		if p.newlineBehavior != NewlineBehaviorPreserve && p.newlineBehavior != NewlineBehaviorHTML {
+			// We're configured to skip tables with newlines
+			return nil, false
+		}
+		content = replaceNewlinesWithBreaks(content)
 	}
-	if p.promoteFirstRowToHeader {
-		rowContents = removeFirstRowIfEmpty(rowContents)
-	}
-
-	return rowContents
+	return content, true
 }
 
 func collectCaption(ctx converter.Context, node *html.Node) []byte {
-	captionNode := dom.FindFirstNode(node, func(node *html.Node) bool {
+	captionNode := findFirstInTable(node, func(node *html.Node) bool {
 		return node.DataAtom == atom.Caption
 	})
 	if captionNode == nil {
