@@ -2,7 +2,6 @@ package table
 
 import (
 	"strings"
-	"unicode/utf8"
 
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
 	"golang.org/x/net/html"
@@ -20,10 +19,6 @@ func (p *tablePlugin) renderTable(ctx converter.Context, w converter.Writer, n *
 	// Sometimes we pad the cells with extra spaces (e.g. "| text    |").
 	// For that we first need to know the maximum width of every column.
 	counts := calculateMaxCounts(table.Rows)
-
-	// Sometimes a row contains less cells that another row.
-	// We then fill it up with empty cells (e.g. "| text |     |").
-	table.Rows = fillUpRows(table.Rows, len(counts))
 
 	// - - - - - - - - - - - - - - - - - - - - - - - - - - //
 
@@ -88,21 +83,28 @@ func (s *tablePlugin) writeHeaderUnderline(w converter.Writer, alignments []stri
 	}
 }
 
-func (s *tablePlugin) writeRow(w converter.Writer, counts []int, cells [][]byte) {
-	for i, cell := range cells {
+func (s *tablePlugin) writeRow(w converter.Writer, counts []int, cells []*cell) {
+	for i, count := range counts {
+		// Sometimes a row contains less cells than another row.
+		// We then write empty cells (e.g. "| text |     |").
+		var content []byte
+		var width int
+		if i < len(cells) {
+			content, width = cells[i].content, cells[i].width
+		}
+
 		isFirstCell := i == 0
 		if isFirstCell {
 			w.WriteString("|")
 		}
 
-		currentCount := utf8.RuneCount(cell)
-		filler := counts[i] - currentCount
+		filler := count - width
 
 		if s.cellPaddingBehavior == CellPaddingBehaviorAligned || s.cellPaddingBehavior == CellPaddingBehaviorMinimal {
 			w.WriteString(" ")
 		}
 
-		w.Write(cell)
+		w.Write(content)
 
 		if s.cellPaddingBehavior == CellPaddingBehaviorAligned && filler > 0 {
 			w.WriteString(strings.Repeat(" ", filler))
